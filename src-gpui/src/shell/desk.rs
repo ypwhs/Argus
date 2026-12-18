@@ -1,5 +1,5 @@
-//! The desktop monitor's window, as the system sees it: never activated by
-//! a click, dragged by any point unless locked and never past its
+//! The desktop monitor's window, as the system sees it: activated by a
+//! left click unless pinned, dragged by any point unless locked and never past its
 //! display's work area, a double click showing
 //! Argus and a right click opening its menu; above other windows or among
 //! them, translucent or not, and passing clicks through when asked. The
@@ -95,6 +95,18 @@ pub(crate) fn install(
     (super::WindowHandle(hwnd), changes)
 }
 
+fn mouse_activation(style: isize, l: LPARAM) -> LRESULT {
+    // The high word identifies the mouse message Windows will deliver next.
+    let button = ((l.0 >> 16) & 0xffff) as u32;
+    let passive = WS_EX_TOPMOST | WS_EX_TRANSPARENT;
+    if style & passive.0 as isize == 0 && button == WM_LBUTTONDOWN {
+        // Keep the press for drag and double-click handling.
+        LRESULT(MA_ACTIVATE as isize)
+    } else {
+        LRESULT(MA_NOACTIVATE as isize)
+    }
+}
+
 unsafe extern "system" fn procedure(
     hwnd: HWND,
     message: u32,
@@ -108,8 +120,10 @@ unsafe extern "system" fn procedure(
         return super::ignored_pointer(message);
     }
     match message {
-        // Clicks leave the active window active.
-        WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
+        WM_MOUSEACTIVATE => {
+            let style = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) };
+            return mouse_activation(style, l);
+        }
         WM_LBUTTONDOWN => {
             hover::pressed();
             *PRESS.lock().unwrap() = Some(Press {
@@ -633,8 +647,27 @@ pub(crate) fn visible(window: super::WindowHandle) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{after_display_change, client_size, inside, kept};
-    use windows::Win32::Foundation::RECT;
+    use super::{after_display_change, client_size, inside, kept, mouse_activation};
+    use windows::Win32::Foundation::{LPARAM, RECT};
+    use windows::Win32::UI::WindowsAndMessaging::*;
+
+    #[test]
+    fn only_an_unpinned_interactive_monitor_activates_on_left_press() {
+        let press = |msg: u32| LPARAM(((msg as isize) << 16) | HTCLIENT as isize);
+        let left = press(WM_LBUTTONDOWN);
+        let normal = WS_EX_TOOLWINDOW.0 as isize;
+        assert_eq!(mouse_activation(normal, left).0, MA_ACTIVATE as isize);
+        for flag in [WS_EX_TOPMOST, WS_EX_TRANSPARENT] {
+            assert_eq!(
+                mouse_activation(normal | flag.0 as isize, left).0,
+                MA_NOACTIVATE as isize
+            );
+        }
+        assert_eq!(
+            mouse_activation(normal, press(WM_RBUTTONDOWN)).0,
+            MA_NOACTIVATE as isize
+        );
+    }
 
     const WORK: RECT = RECT {
         left: 0,
